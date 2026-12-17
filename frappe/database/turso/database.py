@@ -1,0 +1,131 @@
+import os
+
+import frappe
+from frappe.database.sqlite.database import SQLiteDatabase
+from frappe.database.turso.client import TursoDaemonClient, TursoDaemonError
+from frappe.utils import get_bench_path
+
+
+def get_turso_socket_path() -> str:
+	return os.path.join(get_bench_path(), "config", "turso.sock")
+
+
+class _TursoCursor:
+	"""A DB-API-shaped view onto the last statement run on a session: Pilot's
+	daemon returns a whole statement's result in one call, so this just holds
+	it, rather than streaming rows the way a real driver cursor would."""
+
+	def __init__(self, client: TursoDaemonClient, session_id: str):
+		self._client = client
+		self._session_id = session_id
+		self._result = None
+
+	def execute(self, sql, parameters=()):
+		self._result = self._client.execute(self._session_id, sql, parameters)
+		return self
+
+	@property
+	def description(self):
+		if not self._result or not self._result["columns"]:
+			return None
+		return tuple((name, None, None, None, None, None, None) for name in self._result["columns"])
+
+	@property
+	def rowcount(self):
+		return self._result["affected_rows"] if self._result else -1
+
+	def fetchall(self):
+		return [tuple(row) for row in self._result["rows"]] if self._result else []
+
+	def close(self):
+		pass
+
+
+class _TursoConnection:
+	"""One daemon session. `commit`/`rollback` send the same literal SQL
+	Frappe's own `Database.commit`/`rollback` already do for MariaDB/Postgres;
+	SQLiteDatabase overrides those to call a real sqlite3.Connection's
+	methods instead, which is why TursoDatabase does not inherit them."""
+
+	def __init__(self, client: TursoDaemonClient, session_id: str):
+		self._client = client
+		self._session_id = session_id
+		self._cursor = _TursoCursor(client, session_id)
+
+	def cursor(self):
+		return self._cursor
+
+	def commit(self):
+		self._client.execute(self._session_id, "COMMIT")
+
+	def rollback(self):
+		self._client.execute(self._session_id, "ROLLBACK")
+
+	def close(self):
+		self._client.close_session(self._session_id)
+
+
+class TursoDatabase(SQLiteDatabase):
+	"""Same SQL dialect and transpilation as SQLiteDatabase, but every
+	connection is a session on the bench's Turso daemon instead of a direct
+	`sqlite3.connect()`, so BEGIN CONCURRENT transactions from every process
+	on the bench can conflict-check against each other.
+
+	Known gaps against SQLiteDatabase, since the daemon's engine has no
+	mechanism to register Python-callback SQL functions the way sqlite3
+	does: ``REGEXP`` itself works natively, but ``regexp_replace``,
+	``regexp_like`` and ``FRAPPE_JSON_CONTAINS`` (JSONContains) do not,
+	and DATE_FORMAT falls back to ``FRAPPE_DATE_FORMAT`` for tokens
+	STRFTIME cannot reproduce (month/day names, AM/PM, 2-digit year, and
+	others) - see `frappe/query_builder/functions.py`.
+	"""
+
+	def setup_type_map(self):
+		super().setup_type_map()
+		self.db_type = "turso"
+
+	def create_connection(self, read_only: bool = False) -> _TursoConnection:
+		client = TursoDaemonClient(get_turso_socket_path())
+		session_id = client.open_session(frappe.local.site)
+		return _TursoConnection(client, session_id)
+
+	def get_connection(self, read_only: bool = False) -> _TursoConnection:
+		return self.create_connection(read_only)
+
+	def _get_max_query_parameters(self) -> int:
+		# SQLite's own default SQLITE_LIMIT_VARIABLE_NUMBER; there is no
+		# per-connection call to read this through the daemon's session API.
+		return 32766
+
+	def begin(self, *, read_only=False, defer_writer_lock=False):
+		try:
+			immediate = self.is_write_request and not defer_writer_lock
+			self.sql("BEGIN CONCURRENT" if immediate else "BEGIN")
+		except TursoDaemonError as e:
+			if not self.is_nested_transaction_error(e):
+				raise
+
+	def start_next_transaction(self, callbacks):
+		"""SQLiteDatabase retakes BEGIN IMMEDIATE's writer lock early only if
+		the callbacks made no writes, to hold it as briefly as possible.
+		BEGIN CONCURRENT acquires no such lock at BEGIN, so there is nothing
+		to retake."""
+		self.begin(defer_writer_lock=True)
+		self.value_cache.clear()
+		self.run_after_transaction_callbacks(callbacks)
+
+	def set_execution_timeout(self, seconds: float):
+		pass
+
+	def get_execution_timeout(self) -> float:
+		return 0
+
+	@staticmethod
+	def is_deadlocked(e) -> bool:
+		if isinstance(e, frappe.QueryDeadlockError):
+			return True
+		return isinstance(e, TursoDaemonError) and e.retryable
+
+	@classmethod
+	def is_timedout(cls, e) -> bool:
+		return isinstance(e, frappe.QueryTimeoutError)

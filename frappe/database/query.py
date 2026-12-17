@@ -394,7 +394,7 @@ class Engine:
 		self.link_table_aliases = {}
 		self.link_table_counts = {}
 
-		assert db_type in ("mariadb", "postgres", "sqlite"), f"unexpected db_type: {db_type}"
+		assert db_type in ("mariadb", "postgres", "sqlite", "turso"), f"unexpected db_type: {db_type}"
 
 		if isinstance(table, Table):
 			self.table = table

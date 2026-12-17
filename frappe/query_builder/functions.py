@@ -1,5 +1,5 @@
 import json
-from datetime import time
+from datetime import datetime, time
 from enum import Enum
 
 from pypika.enums import Arithmetic
@@ -60,19 +60,25 @@ class Now(PypikaNow):
 	"""Current timestamp with SQLite-compatible interval arithmetic."""
 
 	def get_function_sql(self, **kwargs):
-		if getattr(frappe.conf, "db_type", None) == "sqlite":
+		db_type = getattr(frappe.conf, "db_type", None)
+		if db_type == "sqlite":
 			# Frappe registers NOW() on SQLite so it follows the site's timezone.
 			# SQLite's native CURRENT_TIMESTAMP is always UTC.
 			return "NOW()"
+		if db_type == "turso":
+			# Turso has no equivalent registration, so this follows the site's
+			# timezone only when that happens to be UTC, and does not honor
+			# frappe.flags.current_date test overrides.
+			return "DATETIME('now')"
 		return super().get_function_sql(**kwargs)
 
 	def __add__(self, other):
-		if getattr(frappe.conf, "db_type", None) == "sqlite" and isinstance(other, Interval):
+		if getattr(frappe.conf, "db_type", None) in ("sqlite", "turso") and isinstance(other, Interval):
 			return Function("DATETIME", self, *other.sqlite_datetime_modifiers(operation_sign=1))
 		return super().__add__(other)
 
 	def __sub__(self, other):
-		if getattr(frappe.conf, "db_type", None) == "sqlite" and isinstance(other, Interval):
+		if getattr(frappe.conf, "db_type", None) in ("sqlite", "turso") and isinstance(other, Interval):
 			return Function("DATETIME", self, *other.sqlite_datetime_modifiers(operation_sign=-1))
 		return super().__sub__(other)
 
@@ -97,7 +103,14 @@ class Instr(Function):
 		super().__init__("INSTR", haystack, needle, **kwargs)
 
 
-Locate = ImportMapper({db_type_is.MARIADB: Locate, db_type_is.POSTGRES: Strpos, db_type_is.SQLITE: Instr})
+Locate = ImportMapper(
+	{
+		db_type_is.MARIADB: Locate,
+		db_type_is.POSTGRES: Strpos,
+		db_type_is.SQLITE: Instr,
+		db_type_is.TURSO: Instr,
+	}
+)
 
 
 # for backward compatibility
@@ -108,7 +121,7 @@ class Coalesce(PypikaCoalesce):
 	"""Return the sole argument directly because SQLite rejects COALESCE with one argument."""
 
 	def get_function_sql(self, **kwargs):
-		if getattr(frappe.conf, "db_type", None) == "sqlite" and len(self.args) == 1:
+		if getattr(frappe.conf, "db_type", None) in ("sqlite", "turso") and len(self.args) == 1:
 			return self.args[0].get_sql(with_alias=False, subquery=True, **kwargs)
 		return super().get_function_sql(**kwargs)
 
@@ -165,6 +178,7 @@ GroupConcat = ImportMapper(
 		db_type_is.MARIADB: GROUP_CONCAT,
 		db_type_is.POSTGRES: STRING_AGG,
 		db_type_is.SQLITE: SQLITE_GROUP_CONCAT,
+		db_type_is.TURSO: SQLITE_GROUP_CONCAT,
 	}
 )
 
@@ -173,6 +187,7 @@ Match = ImportMapper(
 		db_type_is.MARIADB: MATCH,
 		db_type_is.POSTGRES: TO_TSVECTOR,
 		db_type_is.SQLITE: SQLiteFullTextMatch,
+		db_type_is.TURSO: SQLiteFullTextMatch,
 	}
 )
 
@@ -200,11 +215,29 @@ class _SQLiteTimestamp(Function):
 			super().__init__("FRAPPE_COMBINE_DATETIME", datepart, timepart, alias=alias)
 
 
+class _TursoTimestamp(Function):
+	"""Turso has no equivalent of SQLite's registered FRAPPE_COMBINE_DATETIME,
+	and combining an arbitrary date expression with an arbitrary MariaDB-style
+	TIME duration (sign, HH:MM:SS, possible overflow past 24h) in pure SQL is
+	a real string-parsing exercise, not a one-line native substitute - so this
+	is a known gap rather than a risk of silently wrong datetime math."""
+
+	def __init__(self, datepart, timepart=None, alias=None):
+		if timepart is None:
+			super().__init__("DATETIME", datepart, alias=alias)
+		else:
+			raise NotImplementedError(
+				"CombineDatetime (combining a date with a separate time duration) is not supported "
+				"on Turso. Store the combined value as one Datetime field instead."
+			)
+
+
 Timestamp = ImportMapper(
 	{
 		db_type_is.MARIADB: _StandardTimestamp,
 		db_type_is.POSTGRES: _StandardTimestamp,
 		db_type_is.SQLITE: _SQLiteTimestamp,
+		db_type_is.TURSO: _TursoTimestamp,
 	}
 )
 
@@ -214,6 +247,7 @@ CombineDatetime = ImportMapper(
 		db_type_is.MARIADB: CustomFunction("TIMESTAMP", ["date", "time"]),
 		db_type_is.POSTGRES: _PostgresTimestamp,
 		db_type_is.SQLITE: _SQLiteTimestamp,
+		db_type_is.TURSO: _TursoTimestamp,
 	}
 )
 
@@ -269,6 +303,10 @@ DateFormat = ImportMapper(
 		db_type_is.MARIADB: CustomFunction("DATE_FORMAT", ["date", "format"]),
 		db_type_is.POSTGRES: ToChar,
 		db_type_is.SQLITE: _SQLiteDateFormat,
+		# Covers the same safely-translatable tokens as SQLite; any other
+		# token falls back to FRAPPE_DATE_FORMAT, which Turso cannot run -
+		# a known gap (month/day names, AM/PM, 2-digit year, and others).
+		db_type_is.TURSO: _SQLiteDateFormat,
 	}
 )
 
@@ -303,11 +341,33 @@ class _SQLiteUnixTimestamp(Function):
 		super().__init__("FRAPPE_UNIX_TIMESTAMP", field, alias=alias)
 
 
+class _TursoUnixTimestamp(Function):
+	"""Turso has no FRAPPE_UNIX_TIMESTAMP, but a single field's value can be
+	converted natively: shift it by the session's UTC offset, then read
+	STRFTIME's own epoch-seconds token."""
+
+	def __init__(self, field, alias=None):
+		super().__init__("FRAPPE_UNIX_TIMESTAMP", field, alias=alias)
+
+	def get_function_sql(self, **kwargs):
+		(field_sql,) = (argument.get_sql(with_alias=False, subquery=True, **kwargs) for argument in self.args)
+		offset_minutes = _session_utc_offset_minutes()
+		return f"CAST(STRFTIME('%s', {field_sql}, '{-offset_minutes} minutes') AS INTEGER)"
+
+
+def _session_utc_offset_minutes() -> int:
+	import frappe
+
+	offset = frappe.db._session_time_zone.utcoffset(datetime.now())
+	return int(offset.total_seconds() // 60)
+
+
 UnixTimestamp = ImportMapper(
 	{
 		db_type_is.MARIADB: CustomFunction("unix_timestamp", ["date"]),
 		db_type_is.POSTGRES: _PostgresUnixTimestamp,
 		db_type_is.SQLITE: _SQLiteUnixTimestamp,
+		db_type_is.TURSO: _TursoUnixTimestamp,
 	}
 )
 
@@ -345,6 +405,7 @@ DateDiff = ImportMapper(
 		db_type_is.MARIADB: CustomFunction("DATEDIFF", ["date1", "date2"]),
 		db_type_is.POSTGRES: _PostgresDateDiff,
 		db_type_is.SQLITE: _SQLiteDateDiff,
+		db_type_is.TURSO: _SQLiteDateDiff,
 	}
 )
 
@@ -413,11 +474,25 @@ class _SQLiteJSONContains(Function):
 		super().__init__("FRAPPE_JSON_CONTAINS", target, candidate, **kwargs)
 
 
+class _TursoJSONContains(Function):
+	"""Turso has no equivalent of SQLite's registered FRAPPE_JSON_CONTAINS.
+	MariaDB's JSON_CONTAINS recurses through nested objects/arrays - real SQL
+	to reproduce it (recursive CTEs over json_each/json_type) is involved
+	enough that getting it subtly wrong is a bigger risk than a clear error,
+	so this is a known gap."""
+
+	def __init__(self, target, candidate, **kwargs):
+		raise NotImplementedError(
+			"JSONContains (the `contains` filter on a JSON field) is not supported on Turso."
+		)
+
+
 JSONExtract = ImportMapper(
 	{
 		db_type_is.MARIADB: _MariaDBJSONExtract,
 		db_type_is.POSTGRES: lambda field, path, **kw: field.get_json_value(path),
 		db_type_is.SQLITE: _SQLiteJSONExtract,
+		db_type_is.TURSO: _SQLiteJSONExtract,
 	}
 )
 
@@ -426,6 +501,7 @@ JSONValue = ImportMapper(
 		db_type_is.MARIADB: _MariaDBJSONValue,
 		db_type_is.POSTGRES: lambda field, path, **kw: field.get_text_value(path),
 		db_type_is.SQLITE: _SQLiteJSONValue,
+		db_type_is.TURSO: _SQLiteJSONValue,
 	}
 )
 
@@ -434,6 +510,7 @@ JSONContains = ImportMapper(
 		db_type_is.MARIADB: _MariaDBJSONContains,
 		db_type_is.POSTGRES: lambda target, candidate, **kw: target.contains(candidate),
 		db_type_is.SQLITE: _SQLiteJSONContains,
+		db_type_is.TURSO: _TursoJSONContains,
 	}
 )
 

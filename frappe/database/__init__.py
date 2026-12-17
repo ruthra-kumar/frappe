@@ -17,7 +17,7 @@ def setup_database(force, verbose=None, mariadb_user_host_login_scope=None):
 		import frappe.database.mariadb.setup_db
 
 		return frappe.database.mariadb.setup_db.setup_database(force, verbose, mariadb_user_host_login_scope)
-	elif frappe.conf.db_type == "sqlite":
+	elif frappe.conf.db_type in ("sqlite", "turso"):
 		import frappe.database.sqlite.setup_db
 
 		return frappe.database.sqlite.setup_db.setup_database(force, verbose)
@@ -34,7 +34,7 @@ def bootstrap_database(verbose=None, source_sql=None):
 		import frappe.database.mariadb.setup_db
 
 		return frappe.database.mariadb.setup_db.bootstrap_database(verbose, source_sql)
-	elif frappe.conf.db_type == "sqlite":
+	elif frappe.conf.db_type in ("sqlite", "turso"):
 		import frappe.database.sqlite.setup_db
 
 		return frappe.database.sqlite.setup_db.bootstrap_database(verbose, source_sql)
@@ -51,7 +51,7 @@ def drop_user_and_database(db_name, db_user):
 		import frappe.database.mariadb.setup_db
 
 		return frappe.database.mariadb.setup_db.drop_user_and_database(db_name, db_user)
-	elif frappe.conf.db_type == "sqlite":
+	elif frappe.conf.db_type in ("sqlite", "turso"):
 		import frappe.database.sqlite.setup_db
 
 		return frappe.database.sqlite.setup_db.drop_database(db_name)
@@ -76,6 +76,10 @@ def get_db(socket=None, host=None, user=None, password=None, port=None, cur_db_n
 		import frappe.database.sqlite.database
 
 		return frappe.database.sqlite.database.SQLiteDatabase(cur_db_name=cur_db_name)
+	elif conf.db_type == "turso":
+		import frappe.database.turso.database
+
+		return frappe.database.turso.database.TursoDatabase(cur_db_name=cur_db_name)
 	else:
 		import frappe.database.mariadb.database
 
@@ -156,7 +160,7 @@ def get_command(
 		if extra:
 			command.extend(extra)
 
-	elif frappe.conf.db_type == "sqlite":
+	elif frappe.conf.db_type in ("sqlite", "turso"):
 		bin, bin_name = which("sqlite3"), "sqlite3"
 		db_path = Path(frappe.get_site_path()) / "db" / f"{db_name}.db"
 		command = [db_path.as_posix()]

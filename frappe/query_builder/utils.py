@@ -44,12 +44,14 @@ class db_type_is(Enum):
 	MARIADB = "mariadb"
 	POSTGRES = "postgres"
 	SQLITE = "sqlite"
+	TURSO = "turso"
 
 
 DB_TYPE_MAP = {
 	db_type_is.MARIADB: MariaDB,
 	db_type_is.POSTGRES: Postgres,
 	db_type_is.SQLITE: SQLite,
+	db_type_is.TURSO: SQLite,
 }
 
 assert set(DB_TYPE_MAP) == set(db_type_is), "DB_TYPE_MAP must map every db_type_is member to a builder"
