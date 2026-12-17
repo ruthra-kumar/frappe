@@ -179,7 +179,8 @@ def install_db(
 	remove_missing_apps()
 
 	frappe.db.create_auth_table()
-	frappe.db.create_global_search_table()
+	if frappe.conf.db_type != "turso":
+		frappe.db.create_global_search_table()
 	frappe.db.create_user_settings_table()
 	frappe.db.create_sequence_table()
 

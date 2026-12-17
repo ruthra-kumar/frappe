@@ -10,6 +10,16 @@ def get_turso_socket_path() -> str:
 	return os.path.join(get_bench_path(), "config", "turso.sock")
 
 
+def evict_current_site_from_daemon() -> None:
+	"""Tell the daemon to forget the current site's resident Database. Call
+	this before replacing or deleting the site's database file (drop-site,
+	or new-site's bootstrap copying a fresh template into place), so a later
+	connection reopens the new file instead of reusing a handle to the old
+	one - see pilot.core.database.turso_daemon.registry.DatabaseRegistry.drop.
+	"""
+	TursoDaemonClient(get_turso_socket_path()).drop_site(frappe.local.site)
+
+
 class _TursoCursor:
 	"""A DB-API-shaped view onto the last statement run on a session: Pilot's
 	daemon returns a whole statement's result in one call, so this just holds
@@ -78,6 +88,13 @@ class TursoDatabase(SQLiteDatabase):
 	and DATE_FORMAT falls back to ``FRAPPE_DATE_FORMAT`` for tokens
 	STRFTIME cannot reproduce (month/day names, AM/PM, 2-digit year, and
 	others) - see `frappe/query_builder/functions.py`.
+
+	``__global_search`` is also not created: FTS5 virtual tables cannot
+	be created on a database in MVCC journal mode, so the legacy desk
+	search bar has nothing indexed - see `frappe/utils/global_search.py`.
+	The newer `frappe/search/sqlite_search.py` full-text index is
+	unaffected, since it keeps its own dedicated SQLite file outside
+	the site's configured db_type.
 	"""
 
 	def setup_type_map(self):

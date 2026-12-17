@@ -19,6 +19,11 @@ SQLITE_LEGACY_PARAMETER_LIMIT = 999
 GLOBAL_SEARCH_COLUMN_COUNT = 6
 
 
+def is_global_search_disabled():
+	"""__global_search is not supported on turso: FTS5 virtual tables cannot be created in MVCC mode."""
+	return bool(frappe.local.conf.get("disable_global_search")) or frappe.db.db_type == "turso"
+
+
 def setup_global_search_table():
 	"""
 	Creates __global_search table
@@ -32,6 +37,8 @@ def reset():
 	Deletes all data in __global_search
 	:return:
 	"""
+	if is_global_search_disabled():
+		return
 	frappe.db.delete("__global_search")
 
 
@@ -72,7 +79,7 @@ def rebuild_for_doctype(doctype):
 	searchable fields
 	:param doctype: Doctype
 	"""
-	if frappe.local.conf.get("disable_global_search"):
+	if is_global_search_disabled():
 		return
 
 	def _get_filters():
@@ -156,6 +163,8 @@ def rebuild_for_doctype(doctype):
 
 
 def delete_global_search_records_for_doctype(doctype):
+	if is_global_search_disabled():
+		return
 	frappe.db.delete("__global_search", {"doctype": doctype})
 
 
@@ -249,7 +258,7 @@ def update_global_search(doc):
 	`global_search_queue` from given doc
 	:param doc: Document to be added to global search
 	"""
-	if frappe.local.conf.get("disable_global_search"):
+	if is_global_search_disabled():
 		return
 
 	if doc.docstatus > 1 or (doc.meta.has_field("enabled") and not doc.get("enabled")) or doc.get("disabled"):
@@ -291,7 +300,7 @@ def update_global_search(doc):
 
 
 def update_global_search_for_all_web_pages():
-	if frappe.conf.get("disable_global_search"):
+	if is_global_search_disabled():
 		return
 
 	print("Update global search for all web pages...")
@@ -382,6 +391,9 @@ def sync_global_search():
 	:param flags:
 	:return:
 	"""
+	if is_global_search_disabled():
+		return
+
 	from itertools import islice
 
 	def get_search_queue_item_generator():
@@ -509,6 +521,8 @@ def delete_for_document(doc):
 	been deleted
 	:param doc: Deleted document
 	"""
+	if is_global_search_disabled():
+		return
 	frappe.db.delete("__global_search", {"doctype": doc.doctype, "name": doc.name})
 
 
@@ -525,6 +539,9 @@ def search(text: str, start: int = 0, limit: int = 20, doctype: str = ""):
 		get_doctypes_for_global_search,
 	)
 	from frappe.query_builder.functions import Lower, Match
+
+	if is_global_search_disabled():
+		return []
 
 	results = []
 	sorted_results = []
@@ -604,6 +621,9 @@ def web_search(text: str, scope: str | None = None, start: int = 0, limit: int =
 	"""
 
 	from frappe.query_builder.custom import build_fts5_prefix_query, prefix_tsquery_sql
+
+	if is_global_search_disabled():
+		return []
 
 	limit = max(0, min(cint(limit), WEB_SEARCH_MAX_LIMIT))
 	start = max(0, cint(start))

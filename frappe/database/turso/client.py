@@ -12,6 +12,7 @@ import socket
 OPEN_PATH = "/v1/session/open"
 EXECUTE_PATH = "/v1/session/execute"
 CLOSE_PATH = "/v1/session/close"
+DROP_PATH = "/v1/site/drop"
 HEALTH_PATH = "/v1/health"
 
 
@@ -45,6 +46,12 @@ class TursoDaemonClient:
 
 	def close_session(self, session_id: str) -> None:
 		self._post(CLOSE_PATH, {"session_id": session_id})
+
+	def drop_site(self, site: str) -> None:
+		"""Forget this site's resident Database on the daemon, so a later
+		session reopens its file instead of reusing a handle to a file that
+		was deleted or replaced out from under it."""
+		self._post(DROP_PATH, {"site": site})
 
 	def healthy(self) -> bool:
 		conn = _UnixHTTPConnection(self.socket_path, self._timeout)

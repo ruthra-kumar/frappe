@@ -37,6 +37,11 @@ def bootstrap_database(verbose=None, source_sql=None):
 	elif frappe.conf.db_type in ("sqlite", "turso"):
 		import frappe.database.sqlite.setup_db
 
+		if frappe.conf.db_type == "turso":
+			from frappe.database.turso.database import evict_current_site_from_daemon
+
+			evict_current_site_from_daemon()
+
 		return frappe.database.sqlite.setup_db.bootstrap_database(verbose, source_sql)
 	else:
 		import frappe.database.postgres.setup_db
@@ -53,6 +58,11 @@ def drop_user_and_database(db_name, db_user):
 		return frappe.database.mariadb.setup_db.drop_user_and_database(db_name, db_user)
 	elif frappe.conf.db_type in ("sqlite", "turso"):
 		import frappe.database.sqlite.setup_db
+
+		if frappe.conf.db_type == "turso":
+			from frappe.database.turso.database import evict_current_site_from_daemon
+
+			evict_current_site_from_daemon()
 
 		return frappe.database.sqlite.setup_db.drop_database(db_name)
 	else:
