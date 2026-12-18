@@ -263,7 +263,7 @@ def build_table_count_cache():
 	):
 		return
 
-	if frappe.db.db_type != "sqlite":
+	if frappe.db.db_type not in ["sqlite", "turso"]:
 		table_name = frappe.qb.Field("table_name").as_("name")
 		table_rows = frappe.qb.Field("table_rows").as_("count")
 		information_schema = frappe.qb.Schema("information_schema")

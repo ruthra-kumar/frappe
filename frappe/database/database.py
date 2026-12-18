@@ -71,6 +71,7 @@ MULTI_WORD_PATTERN = re.compile(r'([`"])(tab([A-Z]\w+)( [A-Z]\w+)+)\1')
 BULK_INSERT_IGNORE_DUPLICATES = {
 	"mariadb": ("INSERT IGNORE", ""),
 	"sqlite": ("INSERT OR IGNORE", ""),
+	"turso": ("INSERT OR IGNORE", ""),
 	"postgres": ("INSERT", " ON CONFLICT DO NOTHING"),
 }
 

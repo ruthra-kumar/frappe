@@ -86,7 +86,7 @@ def set_encrypted_password(doctype, name, pwd, fieldname="password"):
 		Auth.doctype, Auth.name, Auth.fieldname, Auth.password, Auth.encrypted
 	)
 
-	assert frappe.db.db_type in ("mariadb", "sqlite", "postgres"), (
+	assert frappe.db.db_type in ("mariadb", "sqlite", "turso", "postgres"), (
 		"exactly one db_type branch must build the insert query"
 	)
 
@@ -95,7 +95,7 @@ def set_encrypted_password(doctype, name, pwd, fieldname="password"):
 		query = query.insert(doctype, name, fieldname, encrypt(pwd), 1).on_duplicate_key_update(
 			Auth.password, Values(Auth.password)
 		)
-	elif frappe.db.db_type == "sqlite":
+	elif frappe.db.db_type in ("sqlite", "turso"):
 		query = query.insert_or_replace(doctype, name, fieldname, encrypt(pwd), 1)
 	elif frappe.db.db_type == "postgres":
 		query = (
@@ -227,7 +227,7 @@ def update_password(user, pwd, doctype="User", fieldname="password", logout_all_
 		Auth.doctype, Auth.name, Auth.fieldname, Auth.password, Auth.encrypted
 	)
 
-	assert frappe.db.db_type in ("mariadb", "sqlite", "postgres"), (
+	assert frappe.db.db_type in ("mariadb", "sqlite", "turso", "postgres"), (
 		"exactly one db_type branch must build the insert query"
 	)
 
@@ -238,7 +238,7 @@ def update_password(user, pwd, doctype="User", fieldname="password", logout_all_
 			.on_duplicate_key_update(Auth.password, hashPwd)
 			.on_duplicate_key_update(Auth.encrypted, 0)
 		)
-	elif frappe.db.db_type == "sqlite":
+	elif frappe.db.db_type in ("sqlite", "turso"):
 		query = query.insert_or_replace(doctype, user, fieldname, hashPwd, 0)
 
 	elif frappe.db.db_type == "postgres":
