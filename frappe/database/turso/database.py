@@ -114,20 +114,37 @@ class TursoDatabase(SQLiteDatabase):
 		# per-connection call to read this through the daemon's session API.
 		return 32766
 
-	def begin(self, *, read_only=False, defer_writer_lock=False):
+	@property
+	def is_write_request(self) -> bool:
+		"""Unlike SQLiteDatabase, default to write whenever there is no HTTP
+		request at all (bench console, migrate, scheduler, queue workers)
+		rather than only for a non-GET method. BEGIN CONCURRENT costs nothing
+		extra for a caller that turns out to be read-only, unlike SQLite's
+		BEGIN IMMEDIATE, which would hold a real lock for nothing."""
+		request = getattr(frappe.local, "request", None)
+		if request is None:
+			return True
+		return (
+			request.method not in ("GET", "HEAD", "OPTIONS", "QUERY")
+			and not frappe.local.flags.request_handled
+		)
+
+	def begin(self, *, read_only=False):
 		try:
-			immediate = self.is_write_request and not defer_writer_lock
-			self.sql("BEGIN CONCURRENT" if immediate else "BEGIN")
+			self.sql("BEGIN CONCURRENT" if self.is_write_request else "BEGIN")
 		except TursoDaemonError as e:
 			if not self.is_nested_transaction_error(e):
 				raise
 
 	def start_next_transaction(self, callbacks):
-		"""SQLiteDatabase retakes BEGIN IMMEDIATE's writer lock early only if
-		the callbacks made no writes, to hold it as briefly as possible.
-		BEGIN CONCURRENT acquires no such lock at BEGIN, so there is nothing
-		to retake."""
-		self.begin(defer_writer_lock=True)
+		"""Unlike SQLiteDatabase, this reopens exactly like `begin()` always
+		does: BEGIN CONCURRENT takes no lock up front, so there is nothing to
+		defer by starting the next transaction with a plain BEGIN instead -
+		doing that silently lost MVCC protection for every transaction after
+		a session's first commit, which is cheap to get wrong since it only
+		shows up on a second write in the same long-lived session (console,
+		a queue worker), not the first."""
+		self.begin()
 		self.value_cache.clear()
 		self.run_after_transaction_callbacks(callbacks)
 
