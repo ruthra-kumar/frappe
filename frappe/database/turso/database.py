@@ -3,6 +3,7 @@ import os
 import frappe
 from frappe.database.sqlite.database import SQLiteDatabase
 from frappe.database.turso.client import TursoDaemonClient, TursoDaemonError
+from frappe.database.turso.compatibility import result_converters, single_table_select_columns
 from frappe.utils import get_bench_path
 
 
@@ -25,13 +26,22 @@ class _TursoCursor:
 	daemon returns a whole statement's result in one call, so this just holds
 	it, rather than streaming rows the way a real driver cursor would."""
 
-	def __init__(self, client: TursoDaemonClient, session_id: str):
+	def __init__(self, client: TursoDaemonClient, session_id: str, database: "TursoDatabase"):
 		self._client = client
 		self._session_id = session_id
+		self._database = database
 		self._result = None
+		self._converters: tuple = ()
 
 	def execute(self, sql, parameters=()):
+		# Resolved before the real call below, never after: get_table_decltypes()
+		# runs its own query on this same session/cursor on a cache miss, which
+		# would otherwise overwrite self._result out from under this call.
+		shape = None if self._database.is_resolving_decltypes else single_table_select_columns(sql)
+		decltypes = self._database.get_table_decltypes(shape[0]) if shape else None
+
 		self._result = self._client.execute(self._session_id, sql, parameters)
+		self._converters = result_converters(sql, decltypes, len(self._result["columns"])) if shape else ()
 		return self
 
 	@property
@@ -45,7 +55,18 @@ class _TursoCursor:
 		return self._result["affected_rows"] if self._result else -1
 
 	def fetchall(self):
-		return [tuple(row) for row in self._result["rows"]] if self._result else []
+		if not self._result:
+			return []
+		rows = self._result["rows"]
+		if not any(self._converters):
+			return [tuple(row) for row in rows]
+		return [
+			tuple(
+				value if fn is None or value is None else fn(value)
+				for value, fn in zip(row, self._converters, strict=True)
+			)
+			for row in rows
+		]
 
 	def close(self):
 		pass
@@ -57,10 +78,10 @@ class _TursoConnection:
 	SQLiteDatabase overrides those to call a real sqlite3.Connection's
 	methods instead, which is why TursoDatabase does not inherit them."""
 
-	def __init__(self, client: TursoDaemonClient, session_id: str):
+	def __init__(self, client: TursoDaemonClient, session_id: str, database: "TursoDatabase"):
 		self._client = client
 		self._session_id = session_id
-		self._cursor = _TursoCursor(client, session_id)
+		self._cursor = _TursoCursor(client, session_id, database)
 
 	def cursor(self):
 		return self._cursor
@@ -100,11 +121,13 @@ class TursoDatabase(SQLiteDatabase):
 	def setup_type_map(self):
 		super().setup_type_map()
 		self.db_type = "turso"
+		self._table_decltypes: dict[str, dict[str, str]] = {}
+		self.is_resolving_decltypes = False
 
 	def create_connection(self, read_only: bool = False) -> _TursoConnection:
 		client = TursoDaemonClient(get_turso_socket_path())
 		session_id = client.open_session(frappe.local.site)
-		return _TursoConnection(client, session_id)
+		return _TursoConnection(client, session_id, self)
 
 	def get_connection(self, read_only: bool = False) -> _TursoConnection:
 		return self.create_connection(read_only)
@@ -113,6 +136,31 @@ class TursoDatabase(SQLiteDatabase):
 		# SQLite's own default SQLITE_LIMIT_VARIABLE_NUMBER; there is no
 		# per-connection call to read this through the daemon's session API.
 		return 32766
+
+	def get_table_decltypes(self, table: str) -> dict[str, str]:
+		"""Declared type per column, straight from the schema - see
+		`frappe.database.turso.compatibility` for why this exists. Cached for
+		this connection's life, invalidated the same way `get_db_table_columns`
+		already is."""
+		cached = self._table_decltypes.get(table)
+		if cached is None:
+			self.is_resolving_decltypes = True
+			try:
+				rows = self.sql(
+					"SELECT name, type FROM pragma_table_info(%s)",
+					(table,),
+					as_dict=True,
+					_skip_sqlite_transpilation=True,
+				)
+			finally:
+				self.is_resolving_decltypes = False
+			cached = self._table_decltypes[table] = {row["name"]: row["type"] for row in rows}
+		return cached
+
+	def _invalidate_transactional_schema_cache(self) -> None:
+		if getattr(self, "_transaction_has_schema_changes", False):
+			self._table_decltypes.clear()
+		super()._invalidate_transactional_schema_cache()
 
 	@property
 	def is_write_request(self) -> bool:
