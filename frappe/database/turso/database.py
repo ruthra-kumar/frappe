@@ -1,14 +1,29 @@
 import os
+from functools import wraps
 
 import frappe
 from frappe.database.sqlite.database import SQLiteDatabase
 from frappe.database.turso.client import TursoDaemonClient, TursoDaemonError
-from frappe.database.turso.compatibility import result_converters, single_table_select_columns
+from frappe.database.turso.compatibility import adapt_params, result_converters, single_table_select_columns
 from frappe.utils import get_bench_path
 
 
 def get_turso_socket_path() -> str:
 	return os.path.join(get_bench_path(), "config", "turso.sock")
+
+
+def adapting(execute):
+	"""Applies `adapt_params` to every statement's parameters, the same way
+	sqlite3's own adapters (stdlib defaults plus Frappe's explicit
+	`register_adapter` calls) apply automatically to every bind call - see
+	`frappe.database.turso.compatibility` for why Turso needs this done
+	explicitly instead."""
+
+	@wraps(execute)
+	def wrapper(self, sql, parameters=()):
+		return execute(self, sql, adapt_params(parameters))
+
+	return wrapper
 
 
 def evict_current_site_from_daemon() -> None:
@@ -33,6 +48,7 @@ class _TursoCursor:
 		self._result = None
 		self._converters: tuple = ()
 
+	@adapting
 	def execute(self, sql, parameters=()):
 		# Resolved before the real call below, never after: get_table_decltypes()
 		# runs its own query on this same session/cursor on a cache miss, which

@@ -1,28 +1,56 @@
-"""Converts Turso query results back to the Python types SQLiteDatabase's
-``sqlite3.register_converter()``/``PARSE_DECLTYPES`` already gives for free.
-pyturso exposes no equivalent, and its cursor never carries a column's
-declared type, so this resolves the declared type itself from the table's
-schema - but only for the one shape that mechanism also needs: a plain
+"""Converts Turso query parameters and results to and from the Python types
+SQLiteDatabase gets for free via ``sqlite3.register_adapter()``/
+``register_converter()`` (plus the stdlib's own default date/datetime
+adapters - see ``sqlite3/dbapi2.py``'s ``register_adapters_and_converters``).
+pyturso has no equivalent at any layer: a raw ``date``/``time``/``Decimal``/
+``UUID`` parameter fails to even JSON-serialize before it reaches the
+daemon, and the daemon's own engine rejects binding one directly regardless.
+``PARAM_ADAPTERS``/``adapt_params`` cover the write side; ``DECLTYPE_CONVERTERS``/
+``result_converters`` cover the read side, resolving the declared type itself
+from the table's schema since pyturso's cursor never carries one - but only
+for the one shape that mechanism also needs: a plain
 ``SELECT col[, col...] FROM table`` with no join or computed expression.
 Any other shape (aggregate, join, expression, ``SELECT *``) is left
 unconverted, same blind spot SQLite's own mechanism already has for those -
 never worse, just not better.
 """
 
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from functools import lru_cache
+from uuid import UUID
 
 import sqlglot
 from sqlglot import expressions as exp
 from sqlglot.errors import SqlglotError
 
-from frappe.database.sqlite.compatibility import convert_sqlite_date, convert_sqlite_time
+from frappe.database.sqlite.compatibility import adapt_sqlite_time, convert_sqlite_date, convert_sqlite_time
+from frappe.utils import format_timedelta
 
 DECLTYPE_CONVERTERS = {
 	"timestamp": datetime.fromisoformat,
 	"date": lambda value: convert_sqlite_date(value.encode()),
 	"time": convert_sqlite_time,
 }
+
+PARAM_ADAPTERS = {
+	date: lambda value: value.isoformat(),
+	datetime: lambda value: value.isoformat(" "),
+	time: adapt_sqlite_time,
+	timedelta: format_timedelta,
+	Decimal: str,
+	UUID: str,
+}
+
+
+def adapt_params(params):
+	"""Bind values as sqlite3's C layer would, for the types it adapts
+	implicitly (`date`/`datetime`, via its own deprecated-but-still-active
+	defaults) or explicitly (`time`/`timedelta`/`Decimal`/`UUID`, via
+	Frappe's own `register_adapter` calls) - neither exists for Turso."""
+	return [
+		PARAM_ADAPTERS[type(value)](value) if type(value) in PARAM_ADAPTERS else value for value in params
+	]
 
 
 @lru_cache(maxsize=1024)
