@@ -105,6 +105,10 @@ class TursoDaemonClient:
 		except OSError as e:
 			sock.close()
 			raise TursoDaemonError(f"Cannot reach the Turso daemon at {self.socket_path}: {e}") from e
+		# Once connected, a statement may legitimately take longer than the
+		# connect timeout - no other engine here caps how long a query may
+		# run, so neither does this.
+		sock.settimeout(None)
 		self._sock = sock
 		self._rfile = sock.makefile("rb")
 		self._wfile = sock.makefile("wb")
